@@ -14,6 +14,19 @@
       "connect_failed": "Failed to connect"
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Connection options",
+        "data": {
+          "release_connection_when_idle": "Release connection when idle"
+        },
+        "data_description": {
+          "release_connection_when_idle": "Disconnect between updates and commands so other clients can connect. Reconnecting adds some overhead."
+        }
+      }
+    }
+  },
   "entity": {
     "select": {
       "op_mode": {

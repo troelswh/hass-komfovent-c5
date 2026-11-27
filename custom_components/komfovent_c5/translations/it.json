@@ -14,6 +14,19 @@
       "connect_failed": "Connessione non riuscita"
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opzioni di connessione",
+        "data": {
+          "release_connection_when_idle": "Rilascia la connessione quando inattiva"
+        },
+        "data_description": {
+          "release_connection_when_idle": "Disconnetti tra aggiornamenti e comandi per consentire la connessione di altri client. La riconnessione comporta un costo aggiuntivo."
+        }
+      }
+    }
+  },
   "entity": {
     "select": {
       "op_mode": {
