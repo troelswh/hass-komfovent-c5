@@ -9,10 +9,12 @@ from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from komfovent_c5 import api, services
 from komfovent_c5.config_flow import ConfigFlow
 from komfovent_c5.const import CONF_RELEASE_CONNECTION_WHEN_IDLE, DOMAIN
 from komfovent_c5.switch import AhuControl
+from pymodbus.exceptions import ConnectionException, ModbusIOException
 
 pytestmark = pytest.mark.asyncio
 
@@ -213,3 +215,168 @@ async def test_control_refresh_does_not_hold_client_lock(modbus):
     modbus.write_register.assert_awaited_once_with(0, 1)
     assert modbus.connect.await_count == 2
     assert modbus.close.call_count == 2
+
+
+@pytest.mark.parametrize("release", [False, True])
+async def test_refresh_retries_whole_snapshot_on_fresh_connection(
+    hass, modbus, release
+):
+    client = api.Client(
+        host="localhost", port=502, release_connection_when_idle=release
+    )
+    attempts = 0
+    snapshot = object()
+
+    async def read_state(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        await client.read_u16(1)
+        if attempts == 1:
+            raise ModbusIOException("last monitoring block failed")
+        await client.read_u16(2)
+        return snapshot
+
+    with (
+        patch("homeassistant.helpers.frame.report_usage"),
+        patch.object(integration.KomfoventState, "read_all", new=read_state),
+    ):
+        coordinator = integration.KomfoventCoordinator(hass, client)
+        coordinator._KomfoventCoordinator__settings = object()
+        assert await coordinator._async_update_data() is snapshot
+        assert modbus.connect.await_count == 2
+        assert [
+            call.args[0] for call in modbus.read_holding_registers.await_args_list
+        ] == [
+            1,
+            1,
+            2,
+        ]
+        assert modbus.close.call_count == (2 if release else 1)
+        await coordinator.async_shutdown()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ConnectionError, TimeoutError, ConnectionException, ModbusIOException],
+)
+async def test_refresh_failure_is_bounded_and_reported(hass, modbus, error):
+    client = api.Client(host="localhost", port=502, release_connection_when_idle=True)
+    if error is ConnectionError:
+        modbus.connect.side_effect = error("unit busy")
+    else:
+        modbus.read_holding_registers.side_effect = error("response missing")
+
+    async def read_state(*_args, **_kwargs):
+        return await client.read_u16(1)
+
+    with (
+        patch("homeassistant.helpers.frame.report_usage"),
+        patch.object(integration.KomfoventState, "read_all", new=read_state),
+    ):
+        coordinator = integration.KomfoventCoordinator(hass, client)
+        coordinator._KomfoventCoordinator__settings = object()
+        with pytest.raises(UpdateFailed) as failure:
+            await coordinator._async_update_data()
+        assert isinstance(failure.value.__cause__, error)
+        assert modbus.connect.await_count == 2
+        assert modbus.close.call_count == 2
+        assert not modbus.connected
+        await coordinator.async_shutdown()
+
+
+async def test_refresh_cancellation_is_not_retried(hass, modbus):
+    client = api.Client(host="localhost", port=502, release_connection_when_idle=True)
+
+    async def read_state(*_args, **_kwargs):
+        asyncio.current_task().cancel()
+        raise ModbusIOException("Request cancelled outside library.")
+
+    with (
+        patch("homeassistant.helpers.frame.report_usage"),
+        patch.object(integration.KomfoventState, "read_all", new=read_state),
+    ):
+        coordinator = integration.KomfoventCoordinator(hass, client)
+        coordinator._KomfoventCoordinator__settings = object()
+        task = asyncio.create_task(coordinator._async_update_data())
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        modbus.connect.assert_awaited_once()
+        assert not modbus.connected
+        await coordinator.async_shutdown()
+
+
+async def test_refresh_does_not_retry_programming_errors(hass, modbus):
+    client = api.Client(host="localhost", port=502, release_connection_when_idle=True)
+    with (
+        patch("homeassistant.helpers.frame.report_usage"),
+        patch.object(
+            integration.KomfoventState,
+            "read_all",
+            side_effect=ValueError("invalid state"),
+        ) as read,
+    ):
+        coordinator = integration.KomfoventCoordinator(hass, client)
+        coordinator._KomfoventCoordinator__settings = object()
+        with pytest.raises(ValueError, match="invalid state"):
+            await coordinator._async_update_data()
+        read.assert_called_once()
+        assert not modbus.connected
+        await coordinator.async_shutdown()
+
+
+async def test_real_tcp_refresh_recovers_after_missing_response(hass):
+    attempts = 0
+    closed = asyncio.Queue()
+    handlers = set()
+
+    async def handle(reader, writer):
+        nonlocal attempts
+        task = asyncio.current_task()
+        handlers.add(task)
+        try:
+            request = await reader.readexactly(12)
+            attempts += 1
+            if attempts == 2:
+                writer.write(
+                    request[:4] + b"\x00\x05" + request[6:7] + b"\x03\x02\x00\x2a"
+                )
+                await writer.drain()
+            assert await reader.read() == b""
+            closed.put_nowait(True)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            handlers.remove(task)
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    client = api.Client(
+        host="127.0.0.1",
+        port=server.sockets[0].getsockname()[1],
+        release_connection_when_idle=True,
+    )
+    client._modbus.ctx.comm_params.timeout_connect = 0.05
+    client._modbus.ctx.retries = 0
+
+    async def read_state(*_args, **_kwargs):
+        return await client.read_u16(1)
+
+    try:
+        async with server:
+            with (
+                patch("homeassistant.helpers.frame.report_usage"),
+                patch.object(integration.KomfoventState, "read_all", new=read_state),
+            ):
+                coordinator = integration.KomfoventCoordinator(hass, client)
+                coordinator._KomfoventCoordinator__settings = object()
+                assert await asyncio.wait_for(coordinator._async_update_data(), 3) == 42
+                await asyncio.wait_for(closed.get(), 1)
+                await asyncio.wait_for(closed.get(), 1)
+                assert attempts == 2
+                assert not client._modbus.connected
+                assert client._modbus.ctx.reconnect_task is None
+                await coordinator.async_shutdown()
+    finally:
+        await client.shutdown()
+        for task in handlers.copy():
+            task.cancel()
+        await asyncio.gather(*handlers, return_exceptions=True)

@@ -9,6 +9,7 @@ from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, cast
 
 from pymodbus.client import AsyncModbusTcpClient
+from pymodbus.exceptions import ConnectionException, ModbusIOException
 
 if TYPE_CHECKING:
     from pymodbus.pdu.register_message import (
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     )
 
 _LOGGER = logging.getLogger(__name__)
+_CONNECTION_HANDOVER_DELAY = 1.0
 
 
 class Client:
@@ -37,6 +39,7 @@ class Client:
         self._release_connection_when_idle = release_connection_when_idle
         self._session_owner: asyncio.Task | None = None
         self._shutdown = False
+        self._last_disconnect: float | None = None
 
     @property
     def host_and_port(self) -> tuple[str, int]:
@@ -51,6 +54,16 @@ class Client:
             raise ConnectionError("client has been shut down")
         if self._modbus.connected:
             return
+        if self._last_disconnect is not None:
+            delay = (
+                self._last_disconnect
+                + _CONNECTION_HANDOVER_DELAY
+                - asyncio.get_running_loop().time()
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+        if self._shutdown:
+            raise ConnectionError("client has been shut down")
         if connect_timeout is not None:
             self._modbus.comm_params.timeout_connect = connect_timeout
         _LOGGER.debug("connecting to %s", self.host_and_port)
@@ -71,6 +84,18 @@ class Client:
             try:
                 await self._connect()
                 yield
+            except (
+                ConnectionError,
+                TimeoutError,
+                ConnectionException,
+                ModbusIOException,
+            ):
+                if not self._release_connection_when_idle:
+                    self._disconnect()
+                # pymodbus can translate task cancellation into ModbusIOException.
+                if task is not None and task.cancelling():
+                    raise asyncio.CancelledError from None
+                raise
             finally:
                 try:
                     if self._release_connection_when_idle:
@@ -81,6 +106,7 @@ class Client:
     def _disconnect(self) -> None:
         _LOGGER.debug("closing the connection")
         self._modbus.close()
+        self._last_disconnect = asyncio.get_running_loop().time()
 
     async def disconnect(self) -> None:
         async with self._lock:

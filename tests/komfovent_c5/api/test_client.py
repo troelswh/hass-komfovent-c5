@@ -1,8 +1,10 @@
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from komfovent_c5.api import Client
+from pymodbus.exceptions import ModbusIOException
 
 pytestmark = pytest.mark.asyncio
 
@@ -163,6 +165,94 @@ async def test_shutdown_waits_and_prevents_reopening(releasing_client, modbus):
         await releasing_client.read_u16(1)
     with pytest.raises(ConnectionError, match="shut down"):
         await releasing_client.connect()
+    modbus.connect.assert_awaited_once()
+    assert not modbus.connected
+
+
+async def test_reconnect_waits_only_for_remaining_handover(
+    releasing_client, modbus, monkeypatch
+):
+    monkeypatch.setattr("komfovent_c5.api.client._CONNECTION_HANDOVER_DELAY", 1.0)
+    loop = asyncio.get_running_loop()
+    await releasing_client.connect()
+    with patch.object(loop, "time", return_value=10.0):
+        await releasing_client.disconnect()
+    with (
+        patch.object(loop, "time", return_value=10.25),
+        patch("komfovent_c5.api.client.asyncio.sleep", new_callable=AsyncMock) as sleep,
+    ):
+        await releasing_client.connect()
+    sleep.assert_awaited_once_with(0.75)
+    with patch.object(loop, "time", return_value=10.25):
+        await releasing_client.disconnect()
+    with (
+        patch.object(loop, "time", return_value=20.0),
+        patch("komfovent_c5.api.client.asyncio.sleep", new_callable=AsyncMock) as sleep,
+    ):
+        await releasing_client.connect()
+    sleep.assert_not_awaited()
+
+
+async def test_cancelled_handover_does_not_connect(
+    releasing_client, modbus, monkeypatch
+):
+    monkeypatch.setattr("komfovent_c5.api.client._CONNECTION_HANDOVER_DELAY", 1.0)
+    await releasing_client.read_u16(1)
+    with (
+        patch(
+            "komfovent_c5.api.client.asyncio.sleep", side_effect=asyncio.CancelledError
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await releasing_client.read_u16(1)
+    modbus.connect.assert_awaited_once()
+    assert not modbus.connected
+
+
+async def test_shutdown_during_handover_does_not_reopen(
+    releasing_client, modbus, monkeypatch
+):
+    monkeypatch.setattr("komfovent_c5.api.client._CONNECTION_HANDOVER_DELAY", 1.0)
+    await releasing_client.read_u16(1)
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def wait(_delay):
+        started.set()
+        await proceed.wait()
+
+    with patch("komfovent_c5.api.client.asyncio.sleep", side_effect=wait):
+        read = asyncio.create_task(releasing_client.read_u16(1))
+        await asyncio.wait_for(started.wait(), 1)
+        shutdown = asyncio.create_task(releasing_client.shutdown())
+        await real_sleep(0)
+        proceed.set()
+        with pytest.raises(ConnectionError, match="shut down"):
+            await read
+        await shutdown
+    modbus.connect.assert_awaited_once()
+    assert not modbus.connected
+
+
+async def test_pymodbus_cancellation_is_not_a_retryable_error(releasing_client, modbus):
+    async def cancelled_read(*_args, **_kwargs):
+        asyncio.current_task().cancel()
+        raise ModbusIOException("Request cancelled outside library.")
+
+    modbus.read_holding_registers.side_effect = cancelled_read
+    task = asyncio.create_task(releasing_client.read_u16(1))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not modbus.connected
+    modbus.connect.assert_awaited_once()
+
+
+async def test_failed_write_is_not_replayed(releasing_client, modbus):
+    modbus.write_register.side_effect = ModbusIOException("response lost")
+    with pytest.raises(ModbusIOException):
+        await releasing_client.write_u16(1, 2)
+    modbus.write_register.assert_awaited_once()
     modbus.connect.assert_awaited_once()
     assert not modbus.connected
 

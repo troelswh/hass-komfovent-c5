@@ -18,6 +18,7 @@ _global_client_lock = asyncio.Lock()
 
 @pytest.fixture
 def modbus(monkeypatch):
+    monkeypatch.setattr("komfovent_c5.api.client._CONNECTION_HANDOVER_DELAY", 0)
     transport = MagicMock()
     transport.connected = False
 

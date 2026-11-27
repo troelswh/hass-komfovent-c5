@@ -12,7 +12,9 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
+    UpdateFailed,
 )
+from pymodbus.exceptions import ConnectionException, ModbusIOException
 
 from . import api, services
 from .const import (
@@ -93,10 +95,25 @@ class KomfoventCoordinator(DataUpdateCoordinator[KomfoventState]):
         return self.__device_info
 
     async def _async_update_data(self) -> KomfoventState:
-        async with self.__client.session():
-            return await KomfoventState.read_all(
-                self.client, self.settings_state, is_extended=self.__is_extended
-            )
+        for attempt in range(2):
+            try:
+                async with self.__client.session():
+                    return await KomfoventState.read_all(
+                        self.client, self.settings_state, is_extended=self.__is_extended
+                    )
+            except (
+                ConnectionError,
+                TimeoutError,
+                ConnectionException,
+                ModbusIOException,
+            ) as exc:
+                if attempt:
+                    raise UpdateFailed(f"Failed to communicate with C5: {exc}") from exc
+                _LOGGER.debug(
+                    "C5 refresh failed; retrying on a fresh connection: %s", exc
+                )
+
+        raise AssertionError("refresh attempts exhausted")
 
     async def _do_init(self) -> None:
         self.__settings = await api.Settings(self.__client).read_all(is_extended=False)

@@ -23,6 +23,8 @@ This option is off by default, keeping the TCP connection open as before. When e
 
 Reconnecting adds some overhead, and clients still compete for access while an operation is in progress. If another client holds the connection, Home Assistant may temporarily be unable to update or control the unit. Changing the option reloads the integration; existing devices and entities are preserved.
 
+After closing a connection, the integration allows a one-second handover interval before reconnecting. A failed read-only update is retried once on a fresh connection before entities become unavailable. Control commands are not replayed by this recovery mechanism, since a command may have succeeded even if its response was lost. Persistent mode also discards failed connections before retrying an update.
+
 ## Contributions are welcome
 
 If you want to contribute to this please read the [Contribution guidelines](CONTRIBUTING.md)
