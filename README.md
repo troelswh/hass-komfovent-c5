@@ -15,6 +15,14 @@ Make sure you have [HACS](https://hacs.xyz) installed.
 3. Restart Home Assistant.
 4. Set up the integration using the UI: [![Add Integration](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=komfovent_c5)
 
+## Connection options
+
+In Home Assistant, go to **Settings > Devices & services**, find the Komfovent C5 integration, and select **Configure** to change **Release connection when idle**.
+
+This option is off by default, keeping the TCP connection open as before. When enabled, the integration connects for each update or control operation and releases the connection afterward, including on errors. This allows other clients, such as the Komfovent mobile app, to connect between operations. Updates still run every 30 seconds.
+
+Reconnecting adds some overhead, and clients still compete for access while an operation is in progress. If another client holds the connection, Home Assistant may temporarily be unable to update or control the unit. Changing the option reloads the integration; existing devices and entities are preserved.
+
 ## Contributions are welcome
 
 If you want to contribute to this please read the [Contribution guidelines](CONTRIBUTING.md)

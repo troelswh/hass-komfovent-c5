@@ -14,6 +14,19 @@
       "connect_failed": "Verbindung fehlgeschlagen"
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Verbindungsoptionen",
+        "data": {
+          "release_connection_when_idle": "Verbindung bei Inaktivität freigeben"
+        },
+        "data_description": {
+          "release_connection_when_idle": "Verbindung zwischen Aktualisierungen und Befehlen trennen, damit andere Clients eine Verbindung herstellen können. Der erneute Verbindungsaufbau verursacht zusätzlichen Aufwand."
+        }
+      }
+    }
+  },
   "entity": {
     "select": {
       "op_mode": {

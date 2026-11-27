@@ -15,7 +15,12 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from . import api, services
-from .const import DOMAIN, PLATFORMS
+from .const import (
+    CONF_RELEASE_CONNECTION_WHEN_IDLE,
+    DEFAULT_RELEASE_CONNECTION_WHEN_IDLE,
+    DOMAIN,
+    PLATFORMS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -88,13 +93,12 @@ class KomfoventCoordinator(DataUpdateCoordinator[KomfoventState]):
         return self.__device_info
 
     async def _async_update_data(self) -> KomfoventState:
-        await self.__client.connect()
-        return await KomfoventState.read_all(
-            self.client, self.settings_state, is_extended=self.__is_extended
-        )
+        async with self.__client.session():
+            return await KomfoventState.read_all(
+                self.client, self.settings_state, is_extended=self.__is_extended
+            )
 
     async def _do_init(self) -> None:
-        await self.__client.connect()
         self.__settings = await api.Settings(self.__client).read_all(is_extended=False)
 
         try:
@@ -117,26 +121,48 @@ class KomfoventCoordinator(DataUpdateCoordinator[KomfoventState]):
 
     async def async_config_entry_first_refresh(self) -> None:
         try:
-            await self._do_init()
+            async with self.client.session():
+                await self._do_init()
         except Exception as exc:
             raise ConfigEntryNotReady from exc
         await super().async_config_entry_first_refresh()
 
     async def async_shutdown(self) -> None:
-        await super().async_shutdown()
-        await self.client.disconnect()
+        try:
+            await super().async_shutdown()
+        finally:
+            await self.client.shutdown()
+
+
+async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     host = entry.data[CONF_HOST]
     port = entry.data[CONF_PORT]
 
-    coordinator = KomfoventCoordinator(hass, api.Client(host=host, port=port))
-    await coordinator.async_config_entry_first_refresh()
-    hass.data[DOMAIN][entry.entry_id] = coordinator
+    coordinator = KomfoventCoordinator(
+        hass,
+        api.Client(
+            host=host,
+            port=port,
+            release_connection_when_idle=entry.options.get(
+                CONF_RELEASE_CONNECTION_WHEN_IDLE,
+                DEFAULT_RELEASE_CONNECTION_WHEN_IDLE,
+            ),
+        ),
+    )
+    try:
+        await coordinator.async_config_entry_first_refresh()
+        hass.data[DOMAIN][entry.entry_id] = coordinator
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        await coordinator.async_shutdown()
+        raise
 
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
+    entry.async_on_unload(entry.add_update_listener(async_update_options))
     return True
 
 

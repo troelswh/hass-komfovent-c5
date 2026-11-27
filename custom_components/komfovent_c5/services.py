@@ -141,23 +141,24 @@ async def set_special_mode_config(hass: HomeAssistant, call: ServiceCall) -> Non
 
     for device_id, coordinator in coordinators_in_call(hass, device_ids):
         try:
-            mode_regs = api.Modes(coordinator.client).mode_registers(
-                api.OperationMode.SPECIAL
-            )
-            flags = await mode_regs.configuration()
-            flags = maybe_set_bit(
-                flags, api.ConfigurationFlags.DEHUMIDIFYING, dehumidifying
-            )
-            flags = maybe_set_bit(
-                flags, api.ConfigurationFlags.HUMIDIFYING, humidifying
-            )
-            flags = maybe_set_bit(
-                flags, api.ConfigurationFlags.RECIRCULATION, recirculation
-            )
-            flags = maybe_set_bit(flags, api.ConfigurationFlags.COOLING, cooling)
-            flags = maybe_set_bit(flags, api.ConfigurationFlags.HEATING, heating)
-            _LOGGER.info("setting config for device id %s: %s", device_id, flags)
-            await mode_regs.set_configuration(flags)
+            async with coordinator.client.session():
+                mode_regs = api.Modes(coordinator.client).mode_registers(
+                    api.OperationMode.SPECIAL
+                )
+                flags = await mode_regs.configuration()
+                flags = maybe_set_bit(
+                    flags, api.ConfigurationFlags.DEHUMIDIFYING, dehumidifying
+                )
+                flags = maybe_set_bit(
+                    flags, api.ConfigurationFlags.HUMIDIFYING, humidifying
+                )
+                flags = maybe_set_bit(
+                    flags, api.ConfigurationFlags.RECIRCULATION, recirculation
+                )
+                flags = maybe_set_bit(flags, api.ConfigurationFlags.COOLING, cooling)
+                flags = maybe_set_bit(flags, api.ConfigurationFlags.HEATING, heating)
+                _LOGGER.info("setting config for device id %s: %s", device_id, flags)
+                await mode_regs.set_configuration(flags)
         except Exception:
             _LOGGER.exception("failed to set extract flow for device id %s", device_id)
 

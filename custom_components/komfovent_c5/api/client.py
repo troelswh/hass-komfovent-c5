@@ -3,7 +3,8 @@ import ctypes
 import datetime
 import itertools
 import logging
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, cast
 
@@ -24,48 +25,87 @@ class Client:
     _lock: asyncio.Lock
     _addr: tuple[str, int]
 
-    def __init__(self, *, host: str, port: int) -> None:
+    def __init__(
+        self, *, host: str, port: int, release_connection_when_idle: bool = False
+    ) -> None:
         self._addr = (host, port)
-        self._modbus = AsyncModbusTcpClient(host, port=port)
+        if release_connection_when_idle:
+            self._modbus = AsyncModbusTcpClient(host, port=port, reconnect_delay=0)
+        else:
+            self._modbus = AsyncModbusTcpClient(host, port=port)
         self._lock = asyncio.Lock()
+        self._release_connection_when_idle = release_connection_when_idle
+        self._session_owner: asyncio.Task | None = None
+        self._shutdown = False
 
     @property
     def host_and_port(self) -> tuple[str, int]:
         return self._addr
 
     async def connect(self, connect_timeout: float | None = None) -> None:
+        async with self._lock:
+            await self._connect(connect_timeout)
+
+    async def _connect(self, connect_timeout: float | None = None) -> None:
+        if self._shutdown:
+            raise ConnectionError("client has been shut down")
         if self._modbus.connected:
             return
+        if connect_timeout is not None:
+            self._modbus.comm_params.timeout_connect = connect_timeout
+        _LOGGER.debug("connecting to %s", self.host_and_port)
+        await self._modbus.connect()
+        # the 'connect' function doesn't bubble the exception unfortunately
+        if not self._modbus.connected:
+            raise ConnectionError("failed to connect")
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[None]:
+        """Serialize an operation, allowing nested calls from its owning task."""
+        task = asyncio.current_task()
+        if task is not None and self._session_owner is task:
+            yield
+            return
         async with self._lock:
-            if connect_timeout is not None:
-                self._modbus.comm_params.timeout_connect = connect_timeout
-            _LOGGER.debug("connecting to %s", self.host_and_port)
-            await self._modbus.connect()
-            # the 'connect' function doesn't bubble the exception unfortunately
-            if not self._modbus.connected:
-                raise ConnectionError("failed to connect")
+            self._session_owner = task
+            try:
+                await self._connect()
+                yield
+            finally:
+                try:
+                    if self._release_connection_when_idle:
+                        self._disconnect()
+                finally:
+                    self._session_owner = None
+
+    def _disconnect(self) -> None:
+        _LOGGER.debug("closing the connection")
+        self._modbus.close()
 
     async def disconnect(self) -> None:
         async with self._lock:
-            _LOGGER.debug("closing the connection")
-            self._modbus.close()
+            self._disconnect()
+
+    async def shutdown(self) -> None:
+        self._shutdown = True
+        await self.disconnect()
 
     async def read_u16(self, address: int) -> int:
-        async with self._lock:
+        async with self.session():
             read_response = cast(
                 "ReadHoldingRegistersResponse",
                 await self._modbus.read_holding_registers(address, count=1),
             )
-        assert not read_response.isError()
+            assert not read_response.isError()
         return read_response.registers[0]
 
     async def write_u16(self, address: int, value: int) -> None:
-        async with self._lock:
+        async with self.session():
             write_response = cast(
                 "WriteSingleRegisterResponse",
                 await self._modbus.write_register(address, value & 0xFFFF),
             )
-        assert not write_response.isError()
+            assert not write_response.isError()
 
     async def read_u8_couple(self, address: int) -> tuple[int, int]:
         value = await self.read_u16(address)
@@ -78,18 +118,18 @@ class Client:
         await self.write_u16(address, value)
 
     async def read_u32(self, address: int) -> int:
-        async with self._lock:
+        async with self.session():
             read_response = cast(
                 "ReadHoldingRegistersResponse",
                 await self._modbus.read_holding_registers(address, count=2),
             )
-        assert not read_response.isError()
+            assert not read_response.isError()
         return consume_u32(iter(read_response.registers))
 
     async def write_u32(self, address: int, value: int) -> None:
         low_register = value & 0x0000FFFF
         high_register = (value & 0xFFFF0000) >> 16
-        async with self._lock:
+        async with self.session():
             write_response = cast(
                 "WriteMultipleRegistersResponse",
                 await self._modbus.write_registers(
@@ -97,7 +137,7 @@ class Client:
                     (high_register, low_register),  # type: ignore
                 ),
             )
-        assert not write_response.isError()
+            assert not write_response.isError()
 
     async def _read_batch(self, address: int, count: int) -> list[int]:
         response = cast(
@@ -109,7 +149,7 @@ class Client:
 
     async def read_many_u16(self, address: int, count: int) -> list[int]:
         registers: list[int] = []
-        async with self._lock:
+        async with self.session():
             address_end = address + count
             for batch_start in range(address, address_end, _MAX_REGISTERS_PER_READ):
                 batch_end = min(batch_start + _MAX_REGISTERS_PER_READ, address_end)
